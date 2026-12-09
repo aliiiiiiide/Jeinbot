@@ -1189,20 +1189,6 @@ async function handleMessage(env, msg) {
       rows.push([btn(BTN_BACK + " لغو", "adm:panel", ST_DANGER)]);
       await send(env, chatId, "🏷 دکمه: " + label + "\n\n⚙️ این دکمه چه کاری انجام دهد؟", ik(rows));
       return;
-    } else if (st.state === "pmsg_react") {
-      await clearState(env, uid);
-      if (text === "/cancel" || text === "لغو") { await send(env, chatId, "لغو شد.", await mainMenu(env)); return; }
-      const emoji = String(text || "").trim().slice(0, 8);
-      const pid = st.pid;
-      let who = "مخاطب";
-      try {
-        const u = await getUser(env, st.ctype || uid);
-        if (u && u.visible) who = await nickname(env, st.ctype || uid);
-      } catch (e) {}
-      const row = pid ? await pendingGet(env, pid) : null;
-      if (st.sender) await send(env, st.sender, "😃 " + who + " به پیام شما ری‌اکشن داد: " + emoji + "\n\n📝 «" + previewOf(row) + "»", await mainMenu(env));
-      await send(env, chatId, "✅ ری‌اکشن شما ثبت شد: " + emoji + "\n\nبه فرستنده اطلاع داده شد.", await mainMenu(env));
-      return;
     } else if (st.state === "adm_btn_label") {
       await clearState(env, uid);
       if (text === "/cancel" || text === "لغو") { await send(env, chatId, "لغو شد.", await adminKeyboard(env)); return; }
@@ -1285,6 +1271,48 @@ async function handleMessage(env, msg) {
       }
       return;
     }
+  }
+
+  /* ---- حالت‌های پیام ناشناس / گزارش ---- */
+  if (st && st.state === "seen_send") {
+      await clearState(env, uid);
+      if (text === "/cancel" || text === "لغو") { await send(env, chatId, "لغو شد.", await mainMenu(env)); return; }
+      const [kind, payload] = extract(msg);
+      const row = st.pid ? await pendingGet(env, st.pid) : null;
+      if (!kind) { await send(env, chatId, "⚠️ این نوع پیام پشتیبانی نمی‌شود."); return; }
+      await bumpLater(env, "messages");
+      let who = "مخاطب";
+      try {
+        const u = await getUser(env, uid);
+        if (u && u.visible) who = await nickname(env, uid);
+      } catch (e) {}
+      const head = "👁 " + who + " پیام شما را دید.\n\n📝 «" + previewOf(row) + "»\n\n💬 " + who + ":\n";
+      if (kind === "text") await send(env, st.sender, head + (payload.text || ""));
+      else await sendAny(env, st.sender, kind, payload, head);
+      await send(env, st.sender, "👇 برای پاسخ یا مسدود کردن:", await pmsgButtons(env, st.pid));
+      await send(env, chatId, "✅ ارسال شد.\n\n👁 فرستنده فهمید که پیامش دیده شد و پیام شما را گرفت.", await mainMenu(env));
+      return;
+  } else if (st && st.state === "rep_reply") {
+      await clearState(env, uid);
+      if (text === "/cancel" || text === "لغو") { await send(env, chatId, "لغو شد.", await adminKeyboard(env)); return; }
+      await send(env, st.to, "📩 پاسخ مدیر ربات به گزارش شما:\n\n" + String(text || "").slice(0, 2000), await mainMenu(env));
+      if (st.rid) await run(env, "UPDATE reports SET handled=1 WHERE id=?", st.rid);
+      await send(env, chatId, "✅ پاسخ برای گزارش‌دهنده ارسال شد.", await adminKeyboard(env));
+      return;
+  } else if (st && st.state === "pmsg_react") {
+      await clearState(env, uid);
+      if (text === "/cancel" || text === "لغو") { await send(env, chatId, "لغو شد.", await mainMenu(env)); return; }
+      const emoji = String(text || "").trim().slice(0, 8);
+      const pid = st.pid;
+      let who = "مخاطب";
+      try {
+        const u = await getUser(env, st.ctype || uid);
+        if (u && u.visible) who = await nickname(env, st.ctype || uid);
+      } catch (e) {}
+      const row = pid ? await pendingGet(env, pid) : null;
+      if (st.sender) await send(env, st.sender, "😃 " + who + " به پیام شما ری‌اکشن داد: " + emoji + "\n\n📝 «" + previewOf(row) + "»", await mainMenu(env));
+      await send(env, chatId, "✅ ری‌اکشن شما ثبت شد: " + emoji + "\n\nبه فرستنده اطلاع داده شد.", await mainMenu(env));
+      return;
   }
 
   /* ---- تغییر لینک سفارشی ---- */
@@ -1530,22 +1558,27 @@ async function handleMessage(env, msg) {
 }
 
 /* ---------------- هندلر کالبک ---------------- */
-async function reportToAdmins(env, uid, row, pid) {
+async function reportToAdmins(env, uid, row, pid, reason = "report") {
   const reporter = uid;
   let reported;
   if (uid === row.sender) reported = row.target;
   else if (uid === row.target) reported = row.sender;
-  else { await answerCb(env, "", "⛔ شما به این پیام دسترسی ندارید.", true); return; }
+  else { await answerCb(env, "", "⛔ شما به این پیام دسترسی ندارید.", true); return 0; }
   let content = "";
   try { content = describePayload(row.kind, JSON.parse(row.payload || "{}")); } catch (e) { content = ""; }
   const rid = await reportAdd(env, reporter, reported, pid, content);
-  let txtAdm = "🚨 گزارش جدید\n\n👤 گزارش‌دهنده: " + (await nickname(env, reporter)) + "\n🆔 آیدی عددی: " + reporter +
-    "\n\n👤 گزارش‌شده: " + (await nickname(env, reported)) + "\n🆔 آیدی عددی: " + reported +
-    "\n\n📩 شماره پیام: " + pid + "\n🕒 زمان: " + new Date().toISOString().slice(0, 16).replace("T", " ");
-  if (content) txtAdm += "\n\n📝 متن پیام گزارش‌شده:\n" + content;
+  const repName = await nickname(env, reporter);
+  const badName = await nickname(env, reported);
+  let txtAdm = (reason === "ban" ? "🚫 درخواست پلاک / مسدودسازی" : "🚨 گزارش جدید") + "\n\n";
+  txtAdm += "👤 گزارش‌دهنده: " + repName + "\n🆔 " + reporter + "\n\n";
+  txtAdm += "👤 گزارش‌شده (متهم): " + badName + "\n🆔 " + reported + "\n\n";
+  txtAdm += "📩 شماره پیام: " + pid + "\n🕒 زمان: " + new Date().toISOString().slice(0, 16).replace("T", " ");
+  if (content) txtAdm += "\n\n📝 متن پیام گزارش‌شده:\n«" + content + "»";
+  txtAdm += "\n\n⚖️ تصمیم شما؟";
   const kb = ik([
-    [btn("🚫 مسدود کردن کاربر", "rep:ban:" + reported, ST_DANGER), btn("✅ رفع محدودیت", "rep:unban:" + reported, ST_PRIMARY)],
-    [btn("🙈 نادیده گرفتن", "rep:ignore:" + rid, ST_PRIMARY)],
+    [btn("✅ تأیید — کاربر مسدود شود", "rep:ban:" + reported + ":" + rid, ST_DANGER)],
+    [btn("❌ رد گزارش (کاربر بماند)", "rep:ignore:" + rid, ST_SUCCESS)],
+    [btn("✍️ پاسخ به گزارش‌دهنده", "rep:reply:" + reporter + ":" + rid, ST_PRIMARY)],
   ]);
   const targets = Array.from(new Set([...(await adminIds(env)), ...ADMIN_IDS]));
   if (row.kind !== "text") {
@@ -1554,6 +1587,7 @@ async function reportToAdmins(env, uid, row, pid) {
     for (const a of targets) await sendAny(env, a, row.kind, payload, "🚨 پیام گزارش‌شده:\n\n");
   }
   for (const a of targets) await send(env, a, txtAdm, kb);
+  return rid;
 }
 
 async function handleCallback(env, cb) {
@@ -1637,9 +1671,23 @@ async function handleCallback(env, cb) {
     const act = p[1];
     const target = toInt(p[2]);
     if (act === "ban") {
+      const rid = toInt(p[3]);
+      if (!isAdm) { await answerCb(env, cb.id, "⛔ فقط مدیر می‌تواند تأیید کند", true); return; }
       await banUser(env, target, uid);
-      await answerCb(env, cb.id, "🚫 کاربر " + target + " مسدود شد", true);
-      await edit(env, chatId, messageId, "🚫 کاربر " + target + " مسدود شد.", ik([[btn("✅ رفع محدودیت", "rep:unban:" + target, ST_PRIMARY)]]));
+      if (rid) await run(env, "UPDATE reports SET handled=1 WHERE id=?", rid);
+      await answerCb(env, cb.id, "🚫 کاربر مسدود شد", true);
+      let nm = String(target);
+      try { nm = await nickname(env, target); } catch (e) {}
+      await edit(env, chatId, messageId, "✅ گزارش تأیید شد.\n\n🚫 کاربر «" + nm + "» (\u200f" + target + ") مسدود شد.\n\nاز این به بعد نمی‌تواند پیام بفرستد.", ik([
+        [btn("✅ رفع محدودیت", "rep:unban:" + target, ST_PRIMARY)],
+        [btn("🔙 پنل مدیریت", "adm:panel", ST_PRIMARY)],
+      ]));
+      return;
+    }
+    if (act === "reply") {
+      await setState(env, uid, "rep_reply", { to: target, rid: toInt(p[3]) });
+      await answerCb(env, cb.id);
+      await edit(env, chatId, messageId, "✍️ متن پاسخ به گزارش‌دهنده را بنویسید:\n\n(برای کاربر " + target + " ارسال می‌شود)\nبرای لغو: /cancel", ik([[btn("↩️ بازگشت", "adm:panel", ST_PRIMARY)]]));
       return;
     }
     if (act === "unban") {
@@ -1650,8 +1698,10 @@ async function handleCallback(env, cb) {
     }
     if (act === "ignore") {
       await run(env, "UPDATE reports SET handled=1 WHERE id=?", target);
-      await answerCb(env, cb.id, "🙈 نادیده گرفته شد");
-      await edit(env, chatId, messageId, "🙈 این گزارش نادیده گرفته شد.", null);
+      await answerCb(env, cb.id, "❌ گزارش رد شد");
+      await edit(env, chatId, messageId, "❌ گزارش رد شد. کاربر مسدود نمی‌شود.", ik([
+        [btn("🔙 پنل مدیریت", "adm:panel", ST_PRIMARY)],
+      ]));
       return;
     }
     return;
@@ -1666,10 +1716,15 @@ async function handleCallback(env, cb) {
     if (!row) { await answerCb(env, cb.id, "❌ این پیام منقضی شده است.", true); return; }
 
     if (act === "ban") {
-      await banUser(env, row.sender, uid);
-      await answerCb(env, cb.id, "🚫 فرستنده مسدود شد", true);
-      await edit(env, chatId, messageId, "🚫 کاربر " + row.sender + " مسدود شد.\n\nدیگر نمی‌تواند برای شما پیام بفرستد.", ik([[btn("✅ رفع محدودیت", "pmsg:unban:" + pid, ST_SUCCESS)]]));
-      try { await send(env, row.sender, "🚫 پیام شما «" + previewOf(row) + "» توسط مخاطب پلاک شد و پاک شد."); } catch (e) {}
+      /* پلاک = گزارش به ادمین؛ مسدودسازی فقط با تأیید ادمین */
+      await clearState(env, uid);
+      await answerCb(env, cb.id, "🚨 برای مدیر ارسال شد", true);
+      await reportToAdmins(env, uid, row, pid, "ban");
+      await edit(env, chatId, messageId, "🚨 گزارش برای مدیر ربات ارسال شد.\n\n⏳ تا تأیید مدیر، فرستنده مسدود نمی‌شود.\n\n👇 می‌توانی همین حالا جواب بدهی یا پیام را ببندی:", ik([
+        [btn("✍️ پاسخ به این پیام", "pmsg:reply:" + pid, ST_SUCCESS)],
+        [btn("👁 دیدن پیام", "pmsg:seen:" + pid, ST_PRIMARY), btn("😃 ری‌اکشن", "pmsg:react:" + pid, ST_SUCCESS)],
+        [btn("🔙 دکمه‌ها", "pmsg:back:" + pid, ST_PRIMARY)],
+      ]));
       return;
     }
     if (act === "unban") {
@@ -1679,27 +1734,44 @@ async function handleCallback(env, cb) {
       return;
     }
     if (act === "seen") {
-      /* فرستنده بفهمد پیامش دیده شد */
+      await answerCb(env, cb.id);
+      await edit(env, chatId, messageId, "👁 دیدن پیام\n\nمی‌خواهی به فرستنده بگویی پیامش را دیدی؟\n\n📝 «" + previewOf(row) + "»", ik([
+        [btn("👁 بله، بگو دیدم", "pmsg:seen_yes:" + pid, ST_SUCCESS)],
+        [btn("✍️ بله + یک پیام هم بفرست", "pmsg:seen_msg:" + pid, ST_PRIMARY)],
+        [btn("↩️ بازگشت", "pmsg:back:" + pid, ST_PRIMARY)],
+      ]));
+      return;
+    }
+    if (act === "seen_yes") {
       try { await api(env, "deleteMessage", { chat_id: chatId, message_id: messageId }); } catch (e) {}
-      await answerCb(env, cb.id, "👁 به فرستنده اطلاع داده شد", false);
-      let head = "";
+      await answerCb(env, cb.id, "👁 اطلاع داده شد", false);
+      let who = "مخاطب";
       try {
         const u = await getUser(env, row.target);
-        if (u && u.visible) head = "👁 " + (await nickname(env, row.target)) + " پیام شما را دید.";
-        else head = "👁 پیام شما توسط مخاطب دیده شد.";
-      } catch (e) { head = "👁 پیام شما دیده شد."; }
-      await send(env, row.sender, head + "\n\n📝 «" + previewOf(row) + "»", await mainMenu(env, null));
+        if (u && u.visible) who = await nickname(env, row.target);
+      } catch (e) {}
+      await send(env, row.sender, "👁 " + who + " پیام شما را دید.\n\n📝 «" + previewOf(row) + "»", await mainMenu(env, null));
+      return;
+    }
+    if (act === "seen_msg") {
+      await setState(env, uid, "seen_send", { pid, sender: row.sender });
+      await answerCb(env, cb.id);
+      await edit(env, chatId, messageId, "✍️ متنی که می‌خواهی برای فرستنده برود را بنویس:\n\n(به‌همراه «دیده شد» ارسال می‌شود)\n\nبرای لغو: /cancel", ik([
+        [btn("↩️ بازگشت", "pmsg:back:" + pid, ST_PRIMARY)],
+      ]));
+      return;
+    }
+    if (act === "back") {
+      await clearState(env, uid);
+      await answerCb(env, cb.id);
+      await edit(env, chatId, messageId, "👇 برای پاسخ یا مسدود کردن، از دکمه‌های زیر استفاده کنید:", await pmsgButtons(env, pid));
       return;
     }
     if (act === "react") {
-      /* ری‌اکشن: کاربر ایموجی می‌فرستد، به فرستنده اطلاع داده می‌شود */
       await setState(env, uid, "pmsg_react", { pid, sender: row.sender, mid: messageId, cid: chatId });
       await answerCb(env, cb.id);
-      await send(env, chatId, "😃 یک ایموجی بفرستید (مثلاً 😃 ❤️ 👍):\n\nبرای لغو: /cancel", ik([
-        [btn("😃", "pmsg:react_do:" + pid + ":😃", ST_SUCCESS), btn("❤️", "pmsg:react_do:" + pid + ":❤️", ST_SUCCESS)],
-        [btn("👍", "pmsg:react_do:" + pid + ":👍", ST_SUCCESS), btn("🙏", "pmsg:react_do:" + pid + ":🙏", ST_SUCCESS)],
-        [btn("😍", "pmsg:react_do:" + pid + ":😍", ST_SUCCESS), btn("😂", "pmsg:react_do:" + pid + ":😂", ST_SUCCESS)],
-        [btn("⬅️ لغو", "pmsg:cancel", ST_DANGER)],
+      await edit(env, chatId, messageId, "😃 ری‌اکشن\n\nری‌اکشن خودت را بفرست (هر ایموجی یا متن کوتاه):\n\nمثلاً 😃 ❤️ 👍 🔥\n\nبرای لغو: /cancel", ik([
+        [btn("↩️ بازگشت", "pmsg:back:" + pid, ST_PRIMARY)],
       ]));
       return;
     }
