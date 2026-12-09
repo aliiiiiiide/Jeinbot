@@ -147,6 +147,10 @@ async function ensureSchema(env) {
       _schemaErr = String((e && e.message) || e).slice(0, 160);
     }
   }
+  // ستون‌های افزودنی (اگر از قبل باشند خطا می‌دهد و نادیده گرفته می‌شود)
+  for (const alter of ["ALTER TABLE users ADD COLUMN blocked INTEGER DEFAULT 0"]) {
+    try { await env.DB.prepare(alter).run(); } catch (e) {}
+  }
   if (!_schemaErr) _schemaReady = true;
   try { await ensureDefaults(env); } catch (e) { if (!_schemaErr) _schemaErr = String((e && e.message) || e).slice(0, 160); }
   return _schemaErr;
@@ -180,15 +184,55 @@ async function run(env, sql, ...args) {
   return await env.DB.prepare(sql).bind(...args).run();
 }
 
+/* کش تنظیمات — هر پیام قبلاً ۲ تا ۴ کوئری تکراری می‌زد */
+const _setCache = new Map();
+const SET_TTL = 45000;
+function invalidateSettings(key) {
+  if (key) _setCache.delete(key);
+  else _setCache.clear();
+}
 async function getSetting(env, key, def = null) {
+  const hit = _setCache.get(key);
+  if (hit && Date.now() - hit.ts < SET_TTL) return hit.v === null ? def : hit.v;
   const r = await one(env, "SELECT value FROM settings WHERE key=?", key);
-  return r ? r.value : def;
+  const v = r ? r.value : null;
+  _setCache.set(key, { v, ts: Date.now() });
+  return v === null ? def : v;
+}
+async function getSettings(env, keys) {
+  const out = {};
+  const miss = [];
+  const t = Date.now();
+  for (const k of keys) {
+    const hit = _setCache.get(k);
+    if (hit && t - hit.ts < SET_TTL) out[k] = hit.v;
+    else miss.push(k);
+  }
+  if (miss.length) {
+    const ph = miss.map(() => "?").join(",");
+    const rows = await q(env, "SELECT key,value FROM settings WHERE key IN (" + ph + ")", ...miss);
+    const got = {};
+    for (const r of rows) got[r.key] = r.value;
+    for (const k of miss) {
+      const v = got[k] === undefined ? null : got[k];
+      _setCache.set(k, { v, ts: t });
+      out[k] = v;
+    }
+  }
+  return out;
 }
 async function setSetting(env, key, value) {
   await run(env, "INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, String(value));
+  _setCache.set(key, { v: String(value), ts: Date.now() });
 }
+let currentCtx = null;
 async function bump(env, key, n = 1) {
   await run(env, "INSERT INTO stats(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=value+?", key, n, n);
+}
+function bumpLater(env, key, n = 1) {
+  const p = bump(env, key, n).catch((e) => console.error("BUMP-ERR", String((e && e.message) || e)));
+  if (currentCtx) currentCtx.waitUntil(p);
+  return p;
 }
 async function stat(env, key) {
   const r = await one(env, "SELECT value FROM stats WHERE key=?", key);
@@ -210,42 +254,79 @@ function cleanName(first, username, uid, last) {
   return nm.replace(/\n/g, " ").slice(0, 32);
 }
 
+/* کش کاربر — از یک کوئری اضافه در هر پیام جلوگیری می‌کند */
+const _userCache = new Map();
+const USER_TTL = 120000;
+function invalidateUser(uid) { _userCache.delete(uid); }
+
+function isDefaultNick(nm) {
+  return !nm || String(nm).trim() === "" || nm === "setup" || nm === "کاربر ناشناس";
+}
+
 async function ensureUser(env, uid, username, first, last) {
   const auto = cleanName(first, username, uid, last);
-  const cur = await one(env, "SELECT uid,nickname FROM users WHERE uid=?", uid);
-  if (!cur) {
-    await run(env, "INSERT INTO users(uid,nickname,username,first_name,last_name,joined_at,last_seen) VALUES (?,?,?,?,?,?,?)", uid, auto, username || null, first || null, last || null, now(), now());
-  } else {
-    if (!cur.nickname || String(cur.nickname).trim() === "" || cur.nickname === "setup" || cur.nickname === "کاربر ناشناس") {
-      await run(env, "UPDATE users SET nickname=? WHERE uid=?", auto, uid);
-    }
-    await run(env, "UPDATE users SET username=?, first_name=?, last_name=?, last_seen=? WHERE uid=?", username || null, first || null, last || null, now(), uid);
+  const ts = now();
+  const hit = _userCache.get(uid);
+  if (hit && Date.now() - hit.ts < USER_TTL) {
+    const keep = hit.nickname;
+    await run(env,
+      "INSERT INTO users(uid,nickname,username,first_name,last_name,joined_at,last_seen) VALUES (?,?,?,?,?,?,?) " +
+      "ON CONFLICT(uid) DO UPDATE SET username=excluded.username, first_name=excluded.first_name, last_name=excluded.last_name, last_seen=excluded.last_seen",
+      uid, isDefaultNick(keep) ? auto : keep, username || null, first || null, last || null, ts, ts);
+    if (isDefaultNick(keep)) _userCache.set(uid, { nickname: auto, ts: Date.now() });
+    return;
   }
+  const prev = await one(env, "SELECT nickname FROM users WHERE uid=?", uid);
+  const needNick = !prev || isDefaultNick(prev.nickname);
+  const finalNick = needNick ? auto : prev.nickname;
+  await run(env,
+    "INSERT INTO users(uid,nickname,username,first_name,last_name,joined_at,last_seen) VALUES (?,?,?,?,?,?,?) " +
+    "ON CONFLICT(uid) DO UPDATE SET username=excluded.username, first_name=excluded.first_name, last_name=excluded.last_name, last_seen=excluded.last_seen" +
+    (needNick ? ", nickname=excluded.nickname" : ""),
+    uid, finalNick, username || null, first || null, last || null, ts, ts);
+  _userCache.set(uid, { nickname: finalNick, ts: Date.now() });
 }
 
 async function getUser(env, uid) { return await one(env, "SELECT * FROM users WHERE uid=?", uid); }
 
 async function nickname(env, uid) {
+  const hit = _userCache.get(uid);
+  if (hit && Date.now() - hit.ts < USER_TTL && !isDefaultNick(hit.nickname)) return String(hit.nickname).trim();
   const u = await getUser(env, uid);
   if (!u) return "کاربر ناشناس";
   const nm = String(u.nickname || "").trim();
-  if (nm && nm !== "setup" && nm !== "کاربر ناشناس") return nm;
-  return cleanName(u.first_name, u.username, uid, u.last_name);
+  if (nm && !isDefaultNick(nm)) { _userCache.set(uid, { nickname: nm, ts: Date.now() }); return nm; }
+  const fallback = cleanName(u.first_name, u.username, uid, u.last_name);
+  _userCache.set(uid, { nickname: fallback, ts: Date.now() });
+  return fallback;
 }
 
-async function setNickname(env, uid, nick) { await run(env, "UPDATE users SET nickname=? WHERE uid=?", nick, uid); }
+async function setNickname(env, uid, nick) {
+  await run(env, "UPDATE users SET nickname=? WHERE uid=?", nick, uid);
+  _userCache.set(uid, { nickname: nick, ts: Date.now() });
+}
 
+const _banCache = new Map();
+function invalidateBan(uid) { _banCache.delete(uid); }
 async function isBanned(env, uid) {
+  const hit = _banCache.get(uid);
+  if (hit && Date.now() - hit.ts < 60000) return hit.v;
   const b = await one(env, "SELECT 1 AS x FROM bans WHERE uid=?", uid);
-  if (b) return true;
-  const u = await getUser(env, uid);
-  return !!(u && u.banned);
+  let v = !!b;
+  if (!v) {
+    const u = await getUser(env, uid);
+    v = !!(u && u.banned);
+  }
+  _banCache.set(uid, { v, ts: Date.now() });
+  return v;
 }
 async function banUser(env, uid, by) {
   await run(env, "INSERT OR REPLACE INTO bans(uid,banned_at,by_uid) VALUES (?,?,?)", uid, now(), by || null);
   await run(env, "UPDATE users SET banned=1 WHERE uid=?", uid);
+  invalidateBan(uid); invalidateUser(uid);
 }
 async function unbanUser(env, uid) {
+  invalidateBan(uid); invalidateUser(uid);
   await run(env, "DELETE FROM bans WHERE uid=?", uid);
   await run(env, "UPDATE users SET banned=0 WHERE uid=?", uid);
 }
@@ -266,7 +347,23 @@ async function isAdmin(env, uid) {
 async function adminIds(env) { return (await q(env, "SELECT uid FROM admins ORDER BY uid")).map((r) => r.uid); }
 
 async function countUsers(env) { const r = await one(env, "SELECT COUNT(*) AS c FROM users"); return r ? r.c : 0; }
-async function allUids(env) { return (await q(env, "SELECT uid FROM users WHERE banned=0")).map((r) => r.uid); }
+async function allUids(env) {
+  let rows = [];
+  try {
+    rows = await q(env, "SELECT uid FROM users WHERE COALESCE(banned,0)=0 AND COALESCE(blocked,0)=0 AND uid NOT IN (SELECT uid FROM bans)");
+  } catch (e) {
+    rows = await q(env, "SELECT uid FROM users WHERE COALESCE(banned,0)=0 AND uid NOT IN (SELECT uid FROM bans)");
+  }
+  return rows.map((r) => r.uid);
+}
+async function markBlocked(env, uid) {
+  try { await run(env, "UPDATE users SET blocked=1 WHERE uid=?", uid); } catch (e) {}
+}
+function isBlockedErr(r) {
+  const d = String((r && r.description) || "").toLowerCase();
+  const c = (r && r.error_code) || 0;
+  return c === 403 || c === 400 && /chat not found|user not found/.test(d) || /blocked|deactivated|not found|not a member/.test(d);
+}
 
 /* ---------------- وضعیت ---------------- */
 async function setState(env, uid, state, data = {}) {
@@ -372,6 +469,66 @@ function describePayload(kind, payload, limit = 700) {
   else { body = "[" + (KIND_FA[kind] || kind) + "]"; if (payload.caption) body += " " + payload.caption; }
   body = String(body || "").trim();
   return body.length > limit ? body.slice(0, limit) + "…" : body;
+}
+
+/* ---------------- ارسال همگانی سریع و مقاوم ---------------- */
+async function sendOne(env, u, mode, kind, payload, src_chat, src_mid) {
+  let r = { ok: false };
+  if (mode === "forward" && src_chat && src_mid) {
+    r = await api(env, "forwardMessage", { chat_id: u, from_chat_id: src_chat, message_id: src_mid });
+  }
+  if (!r.ok) r = await api(env, "copyMessage", { chat_id: u, from_chat_id: src_chat, message_id: src_mid });
+  if (!r.ok) r = await sendAny(env, u, kind, payload, "");
+  return r;
+}
+
+async function runBroadcast(env, job) {
+  const { uids, mode, kind, payload, src_chat, src_mid, chatId, messageId } = job;
+  const CONC = 15;
+  const blockedList = [];
+  let sent = 0, failed = 0, done = 0;
+  const total = uids.length;
+
+  for (let i = 0; i < total; i += CONC) {
+    const slice = uids.slice(i, i + CONC);
+    const results = await Promise.all(slice.map((u) => sendOne(env, u, mode, kind, payload, src_chat, src_mid).then((r) => ({ u, r })).catch(() => ({ u, r: { ok: false } }))));
+    const blockedBatch = [];
+    for (const { u, r } of results) {
+      if (r && r.ok) sent++;
+      else {
+        failed++;
+        if (isBlockedErr(r)) { blockedBatch.push(u); blockedList.push(u); }
+      }
+    }
+    done += slice.length;
+    if (blockedBatch.length) {
+      Promise.all(blockedBatch.map((u) => markBlocked(env, u))).catch(() => {});
+    }
+    /* گزارش پیشرفت هر ۱۰۰ نفر */
+    if (done % 100 < CONC && done < total) {
+      try {
+        await edit(env, chatId, messageId, "🚀 در حال ارسال...\n\n👥 " + done + " / " + total + "\n✅ موفق: " + sent + "\n❌ ناموفق: " + failed, null);
+      } catch (e) {}
+    }
+    /* مکث کوتاه برای رعایت محدودیت بله */
+    if (i + CONC < total) await new Promise((r) => setTimeout(r, 120));
+  }
+
+  try {
+    await run(env, "INSERT INTO broadcasts(payload,mode,sent,failed,created_at) VALUES (?,?,?,?,?)", JSON.stringify({ kind }), mode, sent, failed, now());
+  } catch (e) {}
+
+  let report = "✅ ارسال همگانی تمام شد\n\n👥 کل گیرندگان: " + total + "\n📤 روش: " + (mode === "forward" ? "فوروارد" : "کپی") + "\n\n✅ موفق: " + sent + "\n❌ ناموفق: " + failed;
+  if (blockedList.length) {
+    report += "\n\n🚫 ربات را مسدود کرده‌اند: " + blockedList.length + "\n(از این به بعد برای این افراد پیام نمی‌رود)";
+    const tail = blockedList.slice(-15).join("\n");
+    report += "\n\n" + tail + (blockedList.length > 15 ? "\n..." : "");
+  }
+  try {
+    await edit(env, chatId, messageId, report, await adminKeyboard(env));
+  } catch (e) {
+    await send(env, chatId, report, await adminKeyboard(env));
+  }
 }
 
 /* ---------------- کیبوردها ---------------- */
@@ -535,16 +692,11 @@ function cacheSet(uid, v) {
 }
 
 const _joinCache = { at: 0, v: false };
-function invalidateJoin() { _joinCache.at = 0; }
+function invalidateJoin() { _joinCache.at = 0; invalidateSettings("join_enabled"); invalidateSettings("join_channel"); }
 async function joinEnabled(env) {
-  if (_joinCache.at && Date.now() - _joinCache.at < 20000) return _joinCache.v;
-  const r = await q(env, "SELECT key,value FROM settings WHERE key IN ('join_enabled','join_channel')");
-  let on = "0", ch = "";
-  for (const row of r || []) {
-    if (row.key === "join_enabled") on = row.value;
-    else if (row.key === "join_channel") ch = row.value;
-  }
-  const v = on === "1" && !!String(ch || "").trim();
+  if (_joinCache.at && Date.now() - _joinCache.at < 60000) return _joinCache.v;
+  const cfg = await getSettings(env, ["join_enabled", "join_channel"]);
+  const v = cfg.join_enabled === "1" && !!String(cfg.join_channel || "").trim();
   _joinCache.at = Date.now(); _joinCache.v = v;
   return v;
 }
@@ -658,6 +810,13 @@ async function edit(env, chatId, messageId, text, keyboard) {
   return await api(env, "editMessageText", p);
 }
 
+/* پاسخ به کلیک دکمه: زودتر و در پس‌زمینه فرستاده می‌شود تا دکمه فوراً «خاموش» شود */
+function answerFast(env, id) {
+  if (!id) return null;
+  const pr = api(env, "answerCallbackQuery", { callback_query_id: id }).catch(() => {});
+  if (currentCtx) currentCtx.waitUntil(pr);
+  return pr;
+}
 async function answerCb(env, id, text, alert) {
   const p = { callback_query_id: id };
   if (text) { p.text = text; p.show_alert = !!alert; }
@@ -699,12 +858,13 @@ function extract(msg) {
 }
 
 async function sendWelcome(env, chatId, uid) {
-  const [nick, photo, kb, customTxt] = await Promise.all([
+  const [cfg, nick, kb] = await Promise.all([
+    getSettings(env, ["welcome_photo", "txt_welcome"]),
     nickname(env, uid),
-    getSetting(env, "welcome_photo"),
     mainMenu(env),
-    getSetting(env, "txt_welcome"),
   ]);
+  const photo = cfg.welcome_photo;
+  const customTxt = cfg.txt_welcome;
   let text = customTxt || TEXT_DEFAULTS.welcome || "";
   text = text.split("{nick}").join(String(nick)).split("{name}").join(String(nick));
   if (photo) {
@@ -758,18 +918,24 @@ async function handleMessage(env, msg) {
   const chatId = msg.chat.id;
   const from = msg.from || {};
   const uid = from.id;
-  await ensureUser(env, uid, from.username, from.first_name, from.last_name || (msg.chat && msg.chat.last_name));
+  const text = String(msg.text || "").trim();
 
-  if ((await isBanned(env, uid)) && !(await isAdmin(env, uid))) {
+  /* همهٔ خواندن‌های اولیه همزمان — قبلاً پشت‌سرهم بود */
+  const [, banned, stRaw, isAdm] = await Promise.all([
+    ensureUser(env, uid, from.username, from.first_name, from.last_name || (msg.chat && msg.chat.last_name)),
+    isBanned(env, uid),
+    getState(env, uid),
+    isAdmin(env, uid),
+  ]);
+
+  if (banned && !isAdm) {
     await send(env, chatId, "🚫 دسترسی شما به ربات مسدود شده است.");
     return;
   }
 
-  const text = String(msg.text || "").trim();
-  let st = await getState(env, uid);
+  let st = stRaw;
   const ADMIN_STATES = ["msg_to", "reply_to", "adm_bc", "adm_txt"];
   if (text.startsWith("/") && st && !ADMIN_STATES.includes(st.state)) { await clearState(env, uid); st = null; }
-  const isAdm = await isAdmin(env, uid);
   let nickLogged = null;
 
   /* ---- حالت‌های ادمین ---- */
@@ -1116,7 +1282,7 @@ async function handleMessage(env, msg) {
   }
   if (text.startsWith("/mylink") || text.startsWith("/getmylink")) {
     if (!(await requireJoin(env, chatId, uid))) return;
-    await bump(env, "links");
+    bumpLater(env, "links");
     await send(env, chatId, await t(env, "link", { link: await myLink(env, uid) }), await mainMenu(env));
     return;
   }
@@ -1140,7 +1306,7 @@ async function handleMessage(env, msg) {
   if (txt.startsWith("✏️ ")) txt = BTN_RNICK;
   if (txt === BTN_RGETLINK) {
     if (!(await requireJoin(env, chatId, uid))) return;
-    await bump(env, "links");
+    bumpLater(env, "links");
     await send(env, chatId, await t(env, "link", { link: await myLink(env, uid) }), await mainMenu(env));
     return;
   }
@@ -1203,8 +1369,12 @@ async function handleCallback(env, cb) {
   const messageId = msg.message_id;
   const data = String(cb.data || "").trim();
   if (!data) { await answerCb(env, cb.id); return; }
-  await ensureUser(env, uid, cb.from.username, cb.from.first_name, cb.from.last_name);
-  const isAdm = await isAdmin(env, uid);
+  /* دکمه را فوراً از حالت لود خارج کن */
+  answerFast(env, cb.id);
+  const [, isAdm] = await Promise.all([
+    ensureUser(env, uid, cb.from.username, cb.from.first_name, cb.from.last_name),
+    isAdmin(env, uid),
+  ]);
 
   if (data === "join:check") {
     memberCache.delete(uid);
@@ -1256,19 +1426,12 @@ async function handleCallback(env, cb) {
       return;
     }
     await clearState(env, uid);
-    await answerCb(env, cb.id, "🚀 ارسال همگانی شروع شد...");
     const mode = act === "forward" ? "forward" : "copy";
     const uids = await allUids(env);
-    let sent = 0, failed = 0;
-    for (const u of uids) {
-      let r = { ok: false };
-      if (mode === "forward") r = await api(env, "forwardMessage", { chat_id: u, from_chat_id: src_chat, message_id: src_mid });
-      if (!r.ok) r = await api(env, "copyMessage", { chat_id: u, from_chat_id: src_chat, message_id: src_mid });
-      if (!r.ok) r = await sendAny(env, u, kind, payload, "");
-      if (r.ok) sent++; else failed++;
-    }
-    await run(env, "INSERT INTO broadcasts(payload,mode,sent,failed,created_at) VALUES (?,?,?,?,?)", JSON.stringify({ kind }), mode, sent, failed, now());
-    await edit(env, chatId, messageId, "✅ ارسال همگانی تمام شد.\n\n📤 روش: " + (mode === "forward" ? "فوروارد" : "کپی") + "\n✅ موفق: " + sent + "\n❌ ناموفق: " + failed, await adminKeyboard(env));
+    await answerCb(env, cb.id, "🚀 ارسال به " + uids.length + " کاربر شروع شد...");
+    await edit(env, chatId, messageId, "🚀 ارسال همگانی شروع شد\n\n👥 گیرندگان: " + uids.length + "\n📤 روش: " + (mode === "forward" ? "فوروارد" : "کپی") + "\n\n⏳ گزارش نهایی پس از پایان ارسال می‌آید...", null);
+    const job = runBroadcast(env, { uids, mode, kind, payload, src_chat, src_mid, chatId, messageId });
+    if (currentCtx) currentCtx.waitUntil(job); else await job;
     return;
   }
 
@@ -1652,9 +1815,17 @@ async function handleCallback(env, cb) {
 
 /* ---------------- نقطه ورود ---------------- */
 async function handleUpdate(env, upd) {
-  if (upd.message) return await handleMessage(env, upd.message);
-  if (upd.edited_message) return;
-  if (upd.callback_query) return await handleCallback(env, upd.callback_query);
+  try {
+    if (upd.message) return await handleMessage(env, upd.message);
+    if (upd.edited_message) return;
+    if (upd.callback_query) return await handleCallback(env, upd.callback_query);
+  } catch (e) {
+    console.error("UPDATE-ERR", (e && e.stack) || String(e));
+    try {
+      const cid = (upd.message && upd.message.chat && upd.message.chat.id) || (upd.callback_query && upd.callback_query.message && upd.callback_query.message.chat && upd.callback_query.message.chat.id);
+      if (cid) await send(env, cid, "⚠️ خطای موقت. دوباره تلاش کنید.");
+    } catch (e2) {}
+  }
 }
 
 export default {
@@ -1674,6 +1845,7 @@ export default {
       await ensureSchema(env);
       let upd;
       try { upd = await request.json(); } catch (e) { return new Response("bad request", { status: 400 }); }
+      currentCtx = ctx;
       ctx.waitUntil(handleUpdate(env, upd).catch((e) => console.error("HANDLER-ERR", (e && e.stack) || String(e))));
       return new Response("ok");
     }
@@ -1731,5 +1903,17 @@ export default {
     }
 
     return new Response("not found", { status: 404 });
+  },
+
+  /* کرون هر ۵ دقیقه: Worker بیدار می‌ماند تا Cold Start نگیرد */
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil((async () => {
+      try {
+        await ensureSchema(env);
+        await one(env, "SELECT 1 AS x");
+      } catch (e) {
+        console.error("CRON-ERR", String((e && e.message) || e));
+      }
+    })());
   },
 };
