@@ -1,3 +1,8 @@
 name = "jeinbot"
 main = "index.js"
 compatibility_date = "2025-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "jeinbot"
+database_id = "7faba4ae-22b4-4bdc-83c5-9b3f37b11bb8"
