@@ -6,6 +6,7 @@ const ADMIN_IDS = [MAIN_ADMIN];
 const ST_PRIMARY = "primary";
 const ST_SUCCESS = "success";
 const ST_DANGER = "danger";
+const ST_NEUTRAL = "neutral"; // بی‌رنگ
 
 const TXT_RULES = "🇮🇷 لطفاً با توجه به شرایط، از ارسال هرگونه پیام مغایر با قوانین جمهوری اسلامی ایران خودداری کنید.";
 
@@ -98,8 +99,9 @@ async function api(env, method, params = {}) {
 }
 
 function ik(rows) { return { inline_keyboard: rows }; }
-function btn(text, data, style) { const b = { text, callback_data: data }; if (style) b.style = style; return b; }
-function kbtn(text, style) { const b = { text }; if (style) b.style = style; return b; }
+function normStyle(st) { return !st || st === ST_NEUTRAL || st === "none" || st === "default" ? null : st; }
+function btn(text, data, style) { const b = { text, callback_data: data }; const st = normStyle(style); if (st) b.style = st; return b; }
+function kbtn(text, style) { const b = { text }; const st = normStyle(style); if (st) b.style = st; return b; }
 function urlbtn(text, url, style) { const b = { text, url }; if (style) b.style = style; return b; }
 function safeBtn(t) { return String(t || "").slice(0, 60); }
 
@@ -255,7 +257,7 @@ const adminCache = new Map();
 async function isAdmin(env, uid) {
   if (ADMIN_IDS.includes(uid)) return true;
   const hit = adminCache.get(uid);
-  if (hit && Date.now() - hit.ts < 120000) return hit.v;
+  if (hit && Date.now() - hit.ts < 600000) return hit.v;
   const r = await one(env, "SELECT 1 AS x FROM admins WHERE uid=?", uid);
   const v = !!r;
   adminCache.set(uid, { v, ts: Date.now() });
@@ -373,12 +375,22 @@ function describePayload(kind, payload, limit = 700) {
 }
 
 /* ---------------- کیبوردها ---------------- */
-async function mainMenu(env) {
+const _menuCache = { at: 0, rows: null, banners: null };
+function invalidateMenu() { _menuCache.at = 0; }
+
+async function mainMenu(env, nickLabel) {
+  const nickTxt = nickLabel ? "✏️ " + String(nickLabel).slice(0, 20) : BTN_RNICK;
   const rows = [
     [kbtn(BTN_RGETLINK, ST_SUCCESS), kbtn(BTN_RABOUT, ST_PRIMARY)],
-    [kbtn(BTN_RNICK, ST_PRIMARY), kbtn(BTN_RSETTINGS, ST_PRIMARY)],
+    [kbtn(nickTxt, ST_PRIMARY), kbtn(BTN_RSETTINGS, ST_PRIMARY)],
   ];
-  const custom = await q(env, "SELECT * FROM custom_buttons WHERE active=1 ORDER BY pos ASC, id ASC");
+  let custom;
+  if (_menuCache.at && Date.now() - _menuCache.at < 15000) {
+    custom = _menuCache.rows;
+  } else {
+    custom = await q(env, "SELECT * FROM custom_buttons WHERE active=1 ORDER BY pos ASC, id ASC");
+    _menuCache.at = Date.now(); _menuCache.rows = custom;
+  }
   for (let i = 0; i < custom.length; i += 2) {
     rows.push(custom.slice(i, i + 2).map((r) => kbtn(r.label, r.style || ST_PRIMARY)));
   }
@@ -522,10 +534,19 @@ function cacheSet(uid, v) {
   }
 }
 
+const _joinCache = { at: 0, v: false };
+function invalidateJoin() { _joinCache.at = 0; }
 async function joinEnabled(env) {
-  const on = (await getSetting(env, "join_enabled", "0")) === "1";
-  const ch = String((await getSetting(env, "join_channel", "")) || "").trim();
-  return on && !!ch;
+  if (_joinCache.at && Date.now() - _joinCache.at < 20000) return _joinCache.v;
+  const r = await q(env, "SELECT key,value FROM settings WHERE key IN ('join_enabled','join_channel')");
+  let on = "0", ch = "";
+  for (const row of r || []) {
+    if (row.key === "join_enabled") on = row.value;
+    else if (row.key === "join_channel") ch = row.value;
+  }
+  const v = on === "1" && !!String(ch || "").trim();
+  _joinCache.at = Date.now(); _joinCache.v = v;
+  return v;
 }
 
 async function botId(env) {
@@ -678,10 +699,14 @@ function extract(msg) {
 }
 
 async function sendWelcome(env, chatId, uid) {
-  const nick = await nickname(env, uid);
-  const text = await t(env, "welcome", { nick, name: nick });
-  const photo = await getSetting(env, "welcome_photo");
-  const kb = await mainMenu(env);
+  const [nick, photo, kb, customTxt] = await Promise.all([
+    nickname(env, uid),
+    getSetting(env, "welcome_photo"),
+    mainMenu(env),
+    getSetting(env, "txt_welcome"),
+  ]);
+  let text = customTxt || TEXT_DEFAULTS.welcome || "";
+  text = text.split("{nick}").join(String(nick)).split("{name}").join(String(nick));
   if (photo) {
     const r = await api(env, "sendPhoto", { chat_id: chatId, photo, caption: text, reply_markup: kb });
     if (r.ok) return r;
@@ -745,6 +770,7 @@ async function handleMessage(env, msg) {
   const ADMIN_STATES = ["msg_to", "reply_to", "adm_bc", "adm_txt"];
   if (text.startsWith("/") && st && !ADMIN_STATES.includes(st.state)) { await clearState(env, uid); st = null; }
   const isAdm = await isAdmin(env, uid);
+  let nickLogged = null;
 
   /* ---- حالت‌های ادمین ---- */
   if (st && st.state && st.state.startsWith("adm_")) {
@@ -756,7 +782,7 @@ async function handleMessage(env, msg) {
       await setSetting(env, "join_channel", ch);
       await setSetting(env, "join_enabled", "1");
       await clearState(env, uid);
-      memberCache.clear(); cfgCache.at = 0;
+      memberCache.clear(); cfgCache.at = 0; invalidateJoin();
       const v = await validateJoinChannel(env, true);
       if (v.ok) {
         await send(env, chatId, "✅ کانال جوین اجباری تنظیم و تایید شد:\n\n📢 " + ch + "\n\nربات ادمین کانال است ✔️\n\nحالا کاربران غیرعضو قفل می‌شوند تا عضو شوند.", await joinPanelKeyboard(env));
@@ -809,7 +835,7 @@ async function handleMessage(env, msg) {
       if (msg.photo) {
         const fid = msg.photo[msg.photo.length - 1].file_id;
         await setSetting(env, "welcome_photo", fid);
-        await send(env, chatId, "✅ عکس پیام خوش‌آمد تنظیم شد.", await adminKeyboard(env));
+        await send(env, chatId, "✅ عکس پیام خوش‌آمد تنظیم شد.\n\n🗑 برای حذف آن: پنل → «عکس خوش‌آمد» → «حذف عکس خوش‌آمد»", await adminKeyboard(env));
       } else if (text === "/cancel" || text === "لغو") {
         await send(env, chatId, "لغو شد.", await adminKeyboard(env));
       } else {
@@ -842,6 +868,7 @@ async function handleMessage(env, msg) {
         [btn("🟢 سبز (success)", "btns:success", ST_SUCCESS)],
         [btn("🔵 فیروزه‌ای (primary)", "btns:primary", ST_PRIMARY)],
         [btn("🔴 قرمز (danger)", "btns:danger", ST_DANGER)],
+        [btn("⚪ بی‌رنگ (neutral)", "btns:neutral", ST_NEUTRAL)],
         [btn(BTN_BACK + " لغو", "adm:panel", ST_DANGER)],
       ]));
       return;
@@ -858,6 +885,7 @@ async function handleMessage(env, msg) {
         return;
       }
       await run(env, "UPDATE custom_buttons SET label=? WHERE id=?", label, bid);
+      invalidateMenu();
       await send(env, chatId, "✅ متن دکمه به «" + label + "» تغییر کرد.", ik([
         [btn("🧩 دکمه‌های منو", "adm:btns", ST_PRIMARY)],
         [btn(BTN_BACK + " به پنل", "adm:panel", ST_PRIMARY)],
@@ -880,7 +908,9 @@ async function handleMessage(env, msg) {
       }
       const posRow = await one(env, "SELECT COALESCE(MAX(pos),0)+1 AS p FROM custom_buttons");
       await run(env, "INSERT INTO custom_buttons(label,kind,value,pos,style) VALUES (?,?,?,?,?)", st.label, kind, value, posRow ? posRow.p : 1, style);
-      await send(env, chatId, "✅ دکمه با موفقیت به منوی اصلی اضافه شد!\n\n🏷 متن دکمه: " + st.label + "\nنوع: " + (kind === "url" ? "🔗 لینک" : "💬 پیام متنی") + "\n🎨 رنگ: " + style + "\n\n👇 منوی جدید شما:", await mainMenu(env));
+      invalidateMenu();
+      const styleFa = { success: "🟢 سبز", primary: "🔵 فیروزه‌ای", danger: "🔴 قرمز", neutral: "⚪ بی‌رنگ", none: "⚪ بی‌رنگ" }[style] || "⚪ بی‌رنگ";
+      await send(env, chatId, "✅ دکمه با موفقیت به منوی اصلی اضافه شد!\n\n🏷 متن دکمه: " + st.label + "\nنوع: " + (kind === "url" ? "🔗 لینک" : "💬 پیام متنی") + "\n🎨 رنگ: " + styleFa + "\n\n👇 منوی جدید شما:", await mainMenu(env));
       await send(env, chatId, "🛠 پنل مدیریت", await adminKeyboard(env));
       return;
     } else if (st.state === "adm_add") {
@@ -1023,7 +1053,8 @@ async function handleMessage(env, msg) {
       return;
     }
     await setNickname(env, uid, text);
-    await send(env, chatId, "✅ نام نمایشی شما به «" + text + "» تغییر کرد.", await mainMenu(env));
+    nickLogged = text;
+    await send(env, chatId, "✅ نام نمایشی شما به «" + text + "» تغییر کرد.", await mainMenu(env, nickLogged));
     return;
   }
 
@@ -1055,7 +1086,7 @@ async function handleMessage(env, msg) {
   if (text.startsWith("/joinoff")) {
     if (!isAdm) { await send(env, chatId, "⛔ دسترسی ندارید.", await mainMenu(env)); return; }
     await setSetting(env, "join_enabled", "0");
-    memberCache.clear();
+    memberCache.clear(); invalidateJoin();
     await send(env, chatId, "✅ جوین اجباری غیرفعال شد.", await adminKeyboard(env));
     return;
   }
@@ -1099,14 +1130,14 @@ async function handleMessage(env, msg) {
     await send(env, chatId, "🛠 پنل مدیریت", await adminKeyboard(env));
     return;
   }
-  if (text === "/help") {
-    await send(env, chatId, "📚 راهنما\n\n/getmylink — دریافت لینک ناشناس\n/stat — آمار (مدیر)\n/myid — آیدی عددی شما", await mainMenu(env));
-    return;
+  if (text.startsWith("/search") || text.startsWith("/end") || text === "/help") {
+    return; // حذف شده — دستوری ارسال نمی‌شود
   }
 
   /* ---- دکمه‌های منو ---- */
   let txt = text;
   if (LEGACY_BTNS[txt]) txt = LEGACY_BTNS[txt];
+  if (txt.startsWith("✏️ ")) txt = BTN_RNICK;
   if (txt === BTN_RGETLINK) {
     if (!(await requireJoin(env, chatId, uid))) return;
     await bump(env, "links");
@@ -1453,7 +1484,7 @@ async function handleCallback(env, cb) {
     if (act === "ch_clear") {
       await setSetting(env, "join_channel", "");
       await setSetting(env, "join_enabled", "0");
-      memberCache.clear(); cfgCache.at = 0;
+      memberCache.clear(); cfgCache.at = 0; invalidateJoin();
       await answerCb(env, cb.id, "🗑 کانال حذف و جوین اجباری غیرفعال شد");
       await edit(env, chatId, messageId, JOIN_PANEL_TITLE, await joinPanelKeyboard(env));
       return;
@@ -1461,15 +1492,40 @@ async function handleCallback(env, cb) {
     if (act === "ch_toggle") {
       const cur = (await getSetting(env, "join_enabled", "0")) === "1";
       await setSetting(env, "join_enabled", cur ? "0" : "1");
-      memberCache.clear(); cfgCache.at = 0;
+      memberCache.clear(); cfgCache.at = 0; invalidateJoin();
       await answerCb(env, cb.id, "تغییر کرد");
       await edit(env, chatId, messageId, JOIN_PANEL_TITLE, await joinPanelKeyboard(env));
       return;
     }
     if (act === "photo") {
+      const cur = await getSetting(env, "welcome_photo");
       await setState(env, uid, "adm_photo");
       await answerCb(env, cb.id);
-      await edit(env, chatId, messageId, "🖼 عکس پیام خوش‌آمد را بفرستید (یک عکس).\nبرای لغو: /cancel", null);
+      if (cur) {
+        await edit(env, chatId, messageId, "🖼 عکس خوش‌آمد تنظیم شده است.\n\nمی‌توانید عکس جدید بفرستید (جایگزین می‌شود) یا حذفش کنید:\n\n🗑 حذف = پیام خوش‌آمد فقط متنی می‌شود.\n\nبرای ثبت عکس جدید، همین حالا یک عکس بفرستید.\nبرای لغو: /cancel", ik([
+          [btn("🗑 حذف عکس خوش‌آمد", "adm:photodel", ST_DANGER)],
+          [btn("👋 پیش‌نمایش", "adm:preview", ST_PRIMARY), btn(BTN_BACK + " به پنل", "adm:panel", ST_PRIMARY)],
+        ]));
+      } else {
+        await edit(env, chatId, messageId, "🖼 عکس پیام خوش‌آمد را بفرستید (یک عکس).\nبرای لغو: /cancel", null);
+      }
+      return;
+    }
+    if (act === "photodel" || act === "photodel_yes") {
+      await answerCb(env, cb.id);
+      if (act === "photodel") {
+        await edit(env, chatId, messageId, "🗑 حذف عکس خوش‌آمد\n\nمطمئنید؟ پیام خوش‌آمد از این به بعد بدون عکس ارسال می‌شود.", ik([
+          [btn("✅ بله، حذف کن", "adm:photodel_yes", ST_DANGER)],
+          [btn("↩️ انصراف", "adm:photo", ST_PRIMARY)],
+        ]));
+        return;
+      }
+      await run(env, "DELETE FROM settings WHERE key='welcome_photo'");
+      await clearState(env, uid);
+      await edit(env, chatId, messageId, "🗑 عکس خوش‌آمد حذف شد.\n\nپیام خوش‌آمد از این به بعد فقط متنی است.\n\n🖼 برای تنظیم عکس جدید، از پنل دوباره روی «عکس خوش‌آمد» بزنید.", ik([
+        [btn("🖼 عکس خوش‌آمد", "adm:photo", ST_PRIMARY)],
+        [btn(BTN_BACK + " به پنل", "adm:panel", ST_PRIMARY)],
+      ]));
       return;
     }
     if (act === "preview") { await answerCb(env, cb.id); await sendWelcome(env, chatId, uid); return; }
@@ -1552,6 +1608,7 @@ async function handleCallback(env, cb) {
       const bid = toInt(part[2]);
       const row = await one(env, "SELECT * FROM custom_buttons WHERE id=?", bid);
       await run(env, "DELETE FROM custom_buttons WHERE id=?", bid);
+      invalidateMenu();
       await answerCb(env, cb.id, "🗑 حذف شد");
       await edit(env, chatId, messageId, (row ? "🗑 دکمهٔ «" + row.label + "» حذف شد.\n\n" : "🗑 حذف شد.\n\n") + "🧩 دکمه‌های منو", await customButtonsKeyboard(env));
       return;
@@ -1559,6 +1616,7 @@ async function handleCallback(env, cb) {
     if (act === "btog") {
       const bid = toInt(part[2]);
       await run(env, "UPDATE custom_buttons SET active=1-active WHERE id=?", bid);
+      invalidateMenu();
       await answerCb(env, cb.id, "🔁 تغییر کرد");
       await edit(env, chatId, messageId, "🧩 دکمه‌های منو", await customButtonsKeyboard(env));
       return;
@@ -1650,6 +1708,12 @@ export default {
           try {
             if (un) await setSetting(env, "bot_username", un);
             if (id) await setSetting(env, "bot_id", String(id));
+            const cmds = { commands: [
+              { command: "start", description: "شروع" },
+              { command: "getmylink", description: "دریافت لینک ناشناس من" },
+            ] };
+            const cm = await api(env, "setMyCommands", cmds);
+            steps.push("setMyCommands=" + JSON.stringify(cm).slice(0, 160));
           } catch (e) {
             steps.push("saveBot=ERR " + String((e && e.message) || e));
           }
