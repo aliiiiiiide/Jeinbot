@@ -131,22 +131,23 @@ CREATE TABLE IF NOT EXISTS ustate (uid INTEGER PRIMARY KEY, state TEXT, data TEX
 `;
 
 let _schemaReady = false;
+let _schemaErr = "";
 async function ensureSchema(env) {
-  if (_schemaReady) return;
-  try {
-    if (env.DB && typeof env.DB.exec === "function") {
-      await env.DB.exec(SCHEMA_SQL);
-    } else {
-      for (const stmt of SCHEMA_SQL.split(";")) {
-        const q = stmt.trim();
-        if (q) await env.DB.prepare(q).run();
-      }
+  if (_schemaReady) return _schemaErr;
+  _schemaErr = "";
+  if (!env.DB) { _schemaErr = "NO_DB_BINDING"; return _schemaErr; }
+  const stmts = SCHEMA_SQL.split(";").map((x) => x.trim()).filter(Boolean);
+  for (const stmt of stmts) {
+    try {
+      await env.DB.prepare(stmt).run();
+    } catch (e) {
+      console.error("SCHEMA-ERR", String((e && e.message) || e), "|", stmt.slice(0, 60));
+      _schemaErr = String((e && e.message) || e).slice(0, 160);
     }
-    _schemaReady = true;
-  } catch (e) {
-    console.error("SCHEMA-ERR", (e && e.message) || String(e));
   }
-  await ensureDefaults(env);
+  if (!_schemaErr) _schemaReady = true;
+  try { await ensureDefaults(env); } catch (e) { if (!_schemaErr) _schemaErr = String((e && e.message) || e).slice(0, 160); }
+  return _schemaErr;
 }
 
 let _defaultsReady = false;
@@ -1624,8 +1625,14 @@ export default {
       const hook = url.origin + "/webhook/" + (secret || "nosecret");
       let un = "", me = null, r = null;
       try {
-        await ensureSchema(env);
-        steps.push("db=ok");
+        const se = await ensureSchema(env);
+        steps.push(se ? "db=ERR " + se : "db=ok");
+        if (!se && env.DB) {
+          try {
+            const t = await env.DB.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table'").first();
+            steps.push("tables=" + ((t && t.n) || 0));
+          } catch (e) { steps.push("tables=ERR " + String((e && e.message) || e).slice(0, 80)); }
+        }
       } catch (e) {
         steps.push("db=ERR " + String((e && e.message) || e));
       }
