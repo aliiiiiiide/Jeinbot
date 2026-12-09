@@ -1,6 +1,6 @@
 const BUILD = "W1-CLOUDFLARE";
 
-const MAIN_ADMIN = 234775012;
+const MAIN_ADMIN = 1960639288;
 const ADMIN_IDS = [MAIN_ADMIN];
 
 const ST_PRIMARY = "primary";
@@ -103,6 +103,68 @@ function kbtn(text, style) { const b = { text }; if (style) b.style = style; ret
 function urlbtn(text, url, style) { const b = { text, url }; if (style) b.style = style; return b; }
 function safeBtn(t) { return String(t || "").slice(0, 60); }
 
+
+/* ---------------- ساخت خودکار جدول‌ها (بدون نیاز به schema.sql) ---------------- */
+const SCHEMA_SQL = `CREATE TABLE IF NOT EXISTS users (
+  uid INTEGER PRIMARY KEY,
+  nickname TEXT,
+  username TEXT,
+  first_name TEXT,
+  last_name TEXT,
+  joined_at INTEGER,
+  notif INTEGER DEFAULT 1,
+  visible INTEGER DEFAULT 1,
+  banned INTEGER DEFAULT 0,
+  last_seen INTEGER
+);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS stats (key TEXT PRIMARY KEY, value INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS admins (uid INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS links (token TEXT PRIMARY KEY, uid INTEGER NOT NULL, created_at INTEGER);
+CREATE TABLE IF NOT EXISTS user_channels (uid INTEGER PRIMARY KEY, chat_id TEXT, title TEXT, username TEXT, connected_at INTEGER);
+CREATE TABLE IF NOT EXISTS pending_msg (id INTEGER PRIMARY KEY AUTOINCREMENT, sender INTEGER NOT NULL, target INTEGER NOT NULL, kind TEXT, payload TEXT, created_at INTEGER);
+CREATE TABLE IF NOT EXISTS bans (uid INTEGER PRIMARY KEY, banned_at INTEGER, by_uid INTEGER);
+CREATE TABLE IF NOT EXISTS reports (id INTEGER PRIMARY KEY AUTOINCREMENT, reporter INTEGER NOT NULL, reported INTEGER NOT NULL, pid INTEGER, created_at INTEGER, handled INTEGER DEFAULT 0, content TEXT);
+CREATE TABLE IF NOT EXISTS broadcasts (id INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT, mode TEXT, sent INTEGER DEFAULT 0, failed INTEGER DEFAULT 0, created_at INTEGER);
+CREATE TABLE IF NOT EXISTS custom_buttons (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, kind TEXT DEFAULT 'text', value TEXT NOT NULL, pos INTEGER DEFAULT 0, active INTEGER DEFAULT 1, style TEXT DEFAULT 'primary');
+CREATE TABLE IF NOT EXISTS ustate (uid INTEGER PRIMARY KEY, state TEXT, data TEXT, ts INTEGER);
+`;
+
+let _schemaReady = false;
+async function ensureSchema(env) {
+  if (_schemaReady) return;
+  try {
+    if (env.DB && typeof env.DB.exec === "function") {
+      await env.DB.exec(SCHEMA_SQL);
+    } else {
+      for (const stmt of SCHEMA_SQL.split(";")) {
+        const q = stmt.trim();
+        if (q) await env.DB.prepare(q).run();
+      }
+    }
+    _schemaReady = true;
+  } catch (e) {
+    console.error("SCHEMA-ERR", (e && e.message) || String(e));
+  }
+  await ensureDefaults(env);
+}
+
+let _defaultsReady = false;
+async function ensureDefaults(env) {
+  if (_defaultsReady) return;
+  try {
+    await run(env, "INSERT OR IGNORE INTO admins(uid) VALUES (?)", MAIN_ADMIN);
+    await run(env, "INSERT OR IGNORE INTO stats(key,value) VALUES ('messages',0)");
+    await run(env, "INSERT OR IGNORE INTO stats(key,value) VALUES ('links',0)");
+    await run(env, "INSERT OR IGNORE INTO stats(key,value) VALUES ('chats',0)");
+    const jc = await getSetting(env, "join_channel");
+    if (jc === null) await setSetting(env, "join_channel", "");
+    const je = await getSetting(env, "join_enabled");
+    if (je === null) await setSetting(env, "join_enabled", "0");
+    _defaultsReady = true;
+  } catch (e) {}
+}
+
 /* ---------------- دیتابیس ---------------- */
 async function q(env, sql, ...args) {
   const r = await env.DB.prepare(sql).bind(...args).all();
@@ -141,7 +203,7 @@ async function t(env, key, kw = {}) {
 function cleanName(first, username, uid, last) {
   let nm = [first || "", last || ""].map((s) => String(s).trim()).filter(Boolean).join(" ");
   if (!nm && username) nm = "@" + String(username).replace(/^@/, "");
-  if (!nm) nm = uid ? "کاربر " + uid : "کاربر";
+  if (!nm) nm = "کاربر ناشناس";
   return nm.replace(/\n/g, " ").slice(0, 32);
 }
 
@@ -151,7 +213,7 @@ async function ensureUser(env, uid, username, first, last) {
   if (!cur) {
     await run(env, "INSERT INTO users(uid,nickname,username,first_name,last_name,joined_at,last_seen) VALUES (?,?,?,?,?,?,?)", uid, auto, username || null, first || null, last || null, now(), now());
   } else {
-    if (!cur.nickname || String(cur.nickname).trim() === "" || cur.nickname === "setup") {
+    if (!cur.nickname || String(cur.nickname).trim() === "" || cur.nickname === "setup" || cur.nickname === "کاربر ناشناس") {
       await run(env, "UPDATE users SET nickname=? WHERE uid=?", auto, uid);
     }
     await run(env, "UPDATE users SET username=?, first_name=?, last_name=?, last_seen=? WHERE uid=?", username || null, first || null, last || null, now(), uid);
@@ -162,9 +224,9 @@ async function getUser(env, uid) { return await one(env, "SELECT * FROM users WH
 
 async function nickname(env, uid) {
   const u = await getUser(env, uid);
-  if (!u) return "کاربر " + uid;
+  if (!u) return "کاربر ناشناس";
   const nm = String(u.nickname || "").trim();
-  if (nm && nm !== "setup") return nm;
+  if (nm && nm !== "setup" && nm !== "کاربر ناشناس") return nm;
   return cleanName(u.first_name, u.username, uid, u.last_name);
 }
 
@@ -1342,7 +1404,7 @@ async function handleCallback(env, cb) {
       return;
     }
     if (what === "wipe") {
-      await run(env, "UPDATE users SET nickname='setup' WHERE uid=?", uid);
+      await run(env, "UPDATE users SET nickname=NULL WHERE uid=?", uid);
       await answerCb(env, cb.id, "🗑 اطلاعات شما پاک شد", true);
       await edit(env, chatId, messageId, "🗑 اطلاعات شما پاک شد.", null);
       return;
@@ -1539,6 +1601,9 @@ async function handleUpdate(env, upd) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (request.method !== "GET" || url.pathname !== "/") {
+      ctx.waitUntil(ensureSchema(env).catch((e) => console.error("SCHEMA-ERR", (e && e.stack) || String(e))));
+    }
     const secret = env.WEBHOOK_SECRET || "";
 
     if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/health")) {
@@ -1547,6 +1612,7 @@ export default {
 
     if (request.method === "POST") {
       if (secret && url.pathname !== "/webhook/" + secret) return new Response("forbidden", { status: 403 });
+      await ensureSchema(env);
       let upd;
       try { upd = await request.json(); } catch (e) { return new Response("bad request", { status: 400 }); }
       ctx.waitUntil(handleUpdate(env, upd).catch((e) => console.error("HANDLER-ERR", (e && e.stack) || String(e))));
@@ -1554,15 +1620,38 @@ export default {
     }
 
     if (request.method === "GET" && url.pathname === "/setup") {
-      const base = url.origin;
-      const hook = base + "/webhook/" + secret;
-      const r = await api(env, "setWebhook", { url: hook });
-      const me = await api(env, "getMe");
-      const un = (me && me.result && me.result.username) || "";
-      const id = (me && me.result && me.result.id) || 0;
-      if (un) await setSetting(env, "bot_username", un);
-      if (id) await setSetting(env, "bot_id", String(id));
-      return new Response("SETUP\nbot=@" + un + "\nwebhook=" + hook + "\nresult=" + JSON.stringify(r), { headers: { "content-type": "text/plain; charset=utf-8" } });
+      const steps = [];
+      const hook = url.origin + "/webhook/" + (secret || "nosecret");
+      let un = "", me = null, r = null;
+      try {
+        await ensureSchema(env);
+        steps.push("db=ok");
+      } catch (e) {
+        steps.push("db=ERR " + String((e && e.message) || e));
+      }
+      if (!env.BOT_TOKEN) {
+        steps.push("token=MISSING (Secret با نام BOT_TOKEN را اضافه کن)");
+      } else {
+        steps.push("token=set(" + String(env.BOT_TOKEN).length + " chars)");
+        me = await api(env, "getMe", {});
+        if (!me || !me.ok) {
+          steps.push("getMe=ERR " + JSON.stringify((me && (me.description || me)) || {}).slice(0, 200));
+        } else {
+          un = (me.result && me.result.username) || "";
+          const id = (me.result && me.result.id) || 0;
+          steps.push("getMe=ok bot=@" + un + " id=" + id);
+          try {
+            if (un) await setSetting(env, "bot_username", un);
+            if (id) await setSetting(env, "bot_id", String(id));
+          } catch (e) {
+            steps.push("saveBot=ERR " + String((e && e.message) || e));
+          }
+          r = await api(env, "setWebhook", { url: hook });
+          steps.push("setWebhook=" + JSON.stringify(r).slice(0, 300));
+        }
+      }
+      const out = "SETUP\n" + steps.join("\n") + "\nwebhook=" + hook + "\nresult=" + JSON.stringify(r);
+      return new Response(out, { headers: { "content-type": "text/plain; charset=utf-8" } });
     }
 
     if (request.method === "GET" && url.pathname === "/unsetup") {
